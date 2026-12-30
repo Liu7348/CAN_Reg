@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CAN-Reg — 刘嘉俊</title><meta name="author" content="刘嘉俊">
+<meta name="description" content="Verifying candidate poses by surface normal diversity in low-overlap point cloud registration. Registration comparisons, video and reference implementation.">
+<link rel="icon" href="mark.svg"><link rel="stylesheet" href="style.css">
+<script defer src="media/cases.js"></script><script defer src="app.js"></script></head>
+<body><header id="overview">
+<h1><span>CAN-Reg:</span> Verifying Candidate Poses by Surface Normal Diversity in Low-Overlap Registration</h1>
+<p class="author" lang="zh-CN">刘嘉俊</p>
+<nav><a href="#method"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3L2 8l10 5 10-5zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg>Method</a><button id="watch"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 3l16 9-16 9z"/></svg>Video</button><a href="#code"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 7l-5 5 5 5M17 7l5 5-5 5M14 3l-4 18"/></svg>Core code</a><a href="#results"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM3 9h18M3 14h18M10 4v16"/></svg>Results</a></nav></header>
+<main>
+<section id="explore" aria-label="Registration examples">
+<div class="comparison"><figure><img id="left" src="media/2-0.jpg" alt="Coverage pose"><figcaption>Coverage<small id="errA"></small></figcaption></figure>
+<figure><img id="middle" src="media/2-1.jpg" alt="Graph pose"><figcaption>Graph<small id="errB"></small></figcaption></figure>
+<figure><img id="cloud" src="media/2.jpg" alt="Reference alignment"><figcaption>Reference<small>Ground truth</small></figcaption></figure></div>
+<div id="slide" hidden><div id="compare"><img id="after" alt="Graph pose"><img id="before" alt="Coverage pose"><div id="divider"><span>↔</span></div><input type="range" id="wipe" min="0" max="100" value="50" aria-label="Coverage image width in percent"></div>
+<div class="row"><span id="ca"></span><span id="cb"></span></div></div>
+<div class="selection"><button id="prev" aria-label="Previous example">←</button><div class="tabs" id="cases"></div><button id="next" aria-label="Next example">→</button><button id="mode">Compare with slider</button></div>
+<p class="caption"><strong id="pair"></strong> <span id="finding" aria-live="polite"></span> The <b class="orange">source</b> and <b class="blue">target</b> are shown at the same scale across views. Errors are rotation and translation relative to the reference pose.</p>
+</section>
+<section><h2>Overview</h2>
+<p>In low-overlap point cloud registration, an incorrect pose can align more points than the correct one. A large plane may dominate the overlap while providing little evidence about motion along its surface. CAN-Reg rebuilds local correspondences for each candidate and measures how strongly their surface normals constrain translation in three independent directions.</p>
+<p>On 3DLoMatch, CAN-Reg improves registration recall over our local DualReg baseline by 6.74 percentage points with FPFH and 4.55 points with FCGF. On fixed candidates, replacing the normal matrix trace with the directional score yields 21 and 20 additional successful registrations among 1,781 pairs. On ETH3D, the gain depends on the proposal generator.</p></section>
+<section id="method"><h2>Method</h2>
+<p>Coverage selects a pose using geometric proximity at two scales. The examples above compare this baseline with Graph. Graph adds one pose from a compatibility graph and ranks the expanded set by normal diversity. The full system also checks complementary candidates and spatial support.</p>
+<div class="steps"><article><h3>Check coverage</h3>Compare refined poses at two voxel scales. Return the leader early when coverage is sufficient and candidates agree or one clearly leads.</article><article><h3>Rebuild local matches</h3>For ambiguous pairs, add a graph proposal. Under each pose, find nearby surface points in both directions and weight their normal agreement.</article><article><h3>Verify the pose</h3>Combine directional scores with a harmonic mean. Check two complementary fits against the winner using normal diversity and spatial support.</article></div>
+<a class="figure" href="media/method.png" target="_blank" rel="noopener"><img width="2200" style="height:auto" alt="From DualReg seeds to coverage, graph proposals and bidirectional verification on the Lab scene" src="media/method.png">Lab, fragments 26 / 0 <span>Enlarge diagram ↗</span></a>
+<details><summary>The score and its limits</summary>For each direction we compute three times the cube root of the determinant of a weighted normal matrix. Its trace measures total support. The determinant also reflects how that support is distributed across axes. A single plane has a zero determinant even at the correct pose, and a repeated corner can strongly support a wrong pose. The score measures translation constraints at fixed rotation.</details></section>
+<section id="code"><h2>Core implementation</h2>
+<p>Given voxel centroids and unit normals, the example below rebuilds local matches for a rigid pose, computes bidirectional normal diversity and applies the final replacement rule. Candidate generation, voxelization, normal estimation and spatial support computation are external to this example.</p>
+<div class="row tools"><a download href="canreg.py">Download canreg.py ↓</a><button id="copy">Copy code</button></div>
+<pre tabindex="0"><code>import numpy as np
+from scipy.spatial import cKDTree
+
+
+def directional(X, U, Y, V, R, t, s):
+    &quot;&quot;&quot;Rebuild matches before scoring each candidate.&quot;&quot;&quot;
+    if not s &gt; 0:
+        raise ValueError(&quot;s must be positive&quot;)
+    valid = np.isfinite(U).all(axis=1)
+    if not valid.any() or len(Y) == 0:
+        return 0.0
+    # Match to the closest centroid first, then check its normal.
+    d, j = cKDTree(Y).query(X[valid] @ R.T + t)
+    keep = (d &lt; s) &amp; np.isfinite(V[j]).all(axis=1)
+    u = U[valid][keep] @ R.T
+    v = V[j[keep]]
+    cosine = np.sum(u * v, axis=1)
+    w = (1 - (d[keep] / s)**2) * cosine**2
+    H = (v.T * w) @ v / valid.sum()
+    return 3 * np.cbrt(max(0.0, np.linalg.det(H)))
+
+
+def score(X, U, Y, V, R, t, s=0.06):
+    &quot;&quot;&quot;Bidirectional normal diversity. t has shape (3,).&quot;&quot;&quot;
+    a = directional(X, U, Y, V, R, t, s)
+    b = directional(Y, V, X, U, R.T, -R.T @ t, s)
+    return 2 * a * b / (a + b + 1e-12)
+
+
+def accept(d_new, d_old, support_new, support_old, gamma=2.0):
+    &quot;&quot;&quot;Spatial support values are supplied by the caller.&quot;&quot;&quot;
+    return d_new &gt; d_old and (
+        support_new &gt; support_old or d_new &gt; gamma * d_old
+    )</code></pre>
+<p class="note">Requires NumPy and SciPy. Run <code>python canreg.py</code> to compare three orthogonal normals (1.0) with three parallel normals (0.0). The example uses a nearest-neighbor tree in place of the original voxel lookup.</p></section>
+<section id="results"><h2>Registration recall</h2><div class="row"><div class="tabs" id="sets"></div><div class="tabs" id="features"></div></div><p id="protocol"></p><div id="bars" aria-live="polite"></div><p class="note" id="context"></p>
+<details><summary>Protocol, baselines and search limits</summary>These results come from local runs. All four benchmarks informed development. Indoor matches were reconstructed and may differ from published protocols. MAC* and FastMAC* used a 100,000-clique cap. Missing runs are omitted. All descriptor settings within a dataset use the same scan pairs.</details>
+<h3 class="sub">What changes with fixed candidates?</h3><p>Replacing trace with the 3D determinant on the same Graph candidates gave 21 more successes with FPFH and 20 with FCGF on 3DLoMatch. The minimum eigenvalue was competitive across proposal sources.</p>
+<div class="scroll"><table><caption>ETH3D · 500 pairs per source · 15° / 30 cm</caption><thead><tr><th>Proposals</th><th>Mixed pairs</th><th>Trace correct</th><th>3D det. correct</th><th>Wins / losses</th></tr></thead><tbody><tr><td>SIFT triplets</td><td>50</td><td>39</td><td>39</td><td>1 / 1</td></tr><tr><td>DualReg + FPFH</td><td>87</td><td>53</td><td>61</td><td>10 / 2</td></tr></tbody></table></div>
+<p class="note">Only mixed pairs contain both passing and failing poses. The DualReg gain over trace was 1.60 percentage points overall (95% sequence bootstrap interval −0.20 to 3.40). The gain came from two of five sequences. ETH3D pairs were sampled from the public SLAM training partition.</p><a download href="media/results.csv">Download results (CSV) ↓</a></section>
+</main><footer><span>CAN-Reg &nbsp; · &nbsp; <span lang="zh-CN">刘嘉俊</span></span><a href="media/can-reg.mp4" download>Video (MP4)</a><a href="#overview">Back to top ↑</a></footer>
+<dialog id="movie"><div class="row">Coverage vs. Graph · 3DLoMatch<button id="close" aria-label="Close video">×</button></div><video controls playsinline preload="none" poster="media/poster.jpg" src="media/can-reg.mp4"></video><p>Four paired views · Silent film · Fixed pose estimates, moving camera. <a download href="media/can-reg.mp4">Download MP4 ↓</a></p></dialog>
+</body></html>
